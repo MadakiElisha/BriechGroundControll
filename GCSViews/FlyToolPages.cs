@@ -12,6 +12,7 @@ using MissionPlanner.Controls;
 using MissionPlanner.Controls.Fly;
 using MissionPlanner.Utilities;
 using T = MissionPlanner.Utilities.DesignTokens;
+using FlightCommandProfile = MissionPlanner.ArduPilot.FlightCommandProfile;
 
 namespace MissionPlanner.GCSViews
 {
@@ -41,6 +42,8 @@ namespace MissionPlanner.GCSViews
                 case "status": return new FlyStatusPage();
                 case "gauges": return new FlyGaugesPage();
                 case "servo": return new FlyServoPage();
+                case "aux": return new FlyAuxPage();
+                case "simple": return new FlySimplePage();
                 default: return null;
             }
         }
@@ -981,6 +984,398 @@ namespace MissionPlanner.GCSViews
                 var raw = Read(cs, "ch" + r.Number + "out");
                 var pwm = raw == null ? 0 : Convert.ToDouble(raw, CultureInfo.InvariantCulture);
                 r.Output.Text = connected && pwm > 0 ? pwm.ToString("0", CultureInfo.InvariantCulture) : "--";
+            }
+        }
+    }
+
+    // =====================================================================================================
+    // Aux functions
+    // =====================================================================================================
+
+    /// <summary>
+    /// Seven aux-function slots, like Classic Fly's: pick an RCx_OPTION function (searchable by name) and send it
+    /// Low / Mid / High with MAV_CMD_DO_AUX_FUNCTION, without needing an RC switch. Uses the classic settings
+    /// (Aux{n}_desc = function number, _low/_mid/_high = switch positions, _lowdesc/_highdesc = button words).
+    /// </summary>
+    public class FlyAuxPage : FlyToolPage
+    {
+        private const int Slots = 7;
+
+        private class Slot
+        {
+            public int Index;
+            public ComboBox Function;
+            public TokenButton Low, Mid, High;
+            public int? LastPosition;
+        }
+
+        private readonly List<Slot> slots = new List<Slot>();
+        private readonly TableLayoutPanel table;
+        private readonly Label result;
+        private List<KeyValuePair<int, string>> options = new List<KeyValuePair<int, string>>();
+        private string optionsFor;
+        private bool busy;
+
+        public FlyAuxPage()
+        {
+            AutoScroll = true;
+            result = new Label { Dock = DockStyle.Top, Height = 30, Font = T.Detail, TextAlign = ContentAlignment.MiddleLeft,
+                Text = "Pick a function, then Low / Mid / High. Same as flipping an RC switch assigned to it. Right-click a button to rename it." };
+            table = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 4, BackColor = Color.Transparent };
+            table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            for (int i = 0; i < 3; i++)
+                table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 104));
+            for (int i = 0; i < Slots; i++)
+                AddSlot(i);
+            Controls.Add(table);
+            Controls.Add(result);
+            ApplyTokens();
+        }
+
+        private string Key(Slot s, string suffix) => "Aux" + s.Index + "_" + suffix;
+
+        private int Position(Slot s, string which, int fallback)
+        {
+            return int.TryParse(Settings.Instance[Key(s, which)], NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) ? v : fallback;
+        }
+
+        private void AddSlot(int index)
+        {
+            var s = new Slot { Index = index };
+            s.Function = new ComboBox
+            {
+                Dock = DockStyle.Fill,
+                Font = T.Body,
+                DropDownStyle = ComboBoxStyle.DropDown,
+                AutoCompleteMode = AutoCompleteMode.SuggestAppend,
+                AutoCompleteSource = AutoCompleteSource.ListItems,
+                FlatStyle = FlatStyle.Flat,
+                Margin = new Padding(0, 6, T.Space2, 6)
+            };
+            s.Function.SelectionChangeCommitted += (o, e) => Save(s);
+            s.Function.Leave += (o, e) => Save(s);
+            s.Low = MakeButton(s, "lowdesc", "Low", 0);
+            s.Mid = MakeButton(s, null, "Mid", 1);
+            s.High = MakeButton(s, "highdesc", "High", 2);
+
+            table.RowStyles.Add(new RowStyle(SizeType.Absolute, 52));
+            var r = table.RowStyles.Count - 1;
+            table.Controls.Add(s.Function, 0, r);
+            table.Controls.Add(s.Low, 1, r);
+            table.Controls.Add(s.Mid, 2, r);
+            table.Controls.Add(s.High, 3, r);
+            slots.Add(s);
+        }
+
+        private TokenButton MakeButton(Slot s, string wordKey, string word, int defaultPosition)
+        {
+            var b = new TokenButton { Dock = DockStyle.Fill, Margin = new Padding(0, 4, T.Space2, 4) };
+            var which = defaultPosition == 0 ? "low" : defaultPosition == 1 ? "mid" : "high";
+            b.Text = wordKey != null && !string.IsNullOrEmpty(Settings.Instance[Key(s, wordKey)]) ? Settings.Instance[Key(s, wordKey)] : word;
+            b.Click += async (o, e) => await Send(s, Position(s, which, defaultPosition), b.Text);
+            if (wordKey != null)
+            {
+                var menu = new ContextMenuStrip();
+                menu.Items.Add("Rename this button…", null, (o, e) =>
+                {
+                    var v = Settings.Instance[Key(s, wordKey)] ?? "";
+                    if (InputBox.Show("Aux " + (s.Index + 1), "Word on the " + word + " button (empty for the default)", ref v) != DialogResult.OK)
+                        return;
+                    Settings.Instance[Key(s, wordKey)] = v.Trim();
+                    Settings.Instance.Save();
+                    b.Text = string.IsNullOrWhiteSpace(v) ? word : v.Trim();
+                });
+                b.ContextMenuStrip = menu;
+            }
+
+            return b;
+        }
+
+        private void LoadOptions()
+        {
+            var fw = MainV2.comPort?.MAV?.cs?.firmware.ToString() ?? "";
+            if (fw == optionsFor && options.Count > 0)
+                return;
+            optionsFor = fw;
+            try
+            {
+                options = ParameterMetaDataRepository.GetParameterOptionsInt("RC6_OPTION", fw) ?? new List<KeyValuePair<int, string>>();
+            }
+            catch (Exception ex)
+            {
+                log.Debug(ex);
+                options = new List<KeyValuePair<int, string>>();
+            }
+
+            foreach (var s in slots)
+            {
+                s.Function.BeginUpdate();
+                s.Function.DataSource = null;
+                s.Function.Items.Clear();
+                foreach (var kv in options.Where(kv => kv.Key > 0))
+                    s.Function.Items.Add(new FunctionItem(kv.Key, kv.Value));
+                s.Function.EndUpdate();
+                var saved = Position(s, "desc", 0);
+                s.Function.SelectedItem = s.Function.Items.Cast<FunctionItem>().FirstOrDefault(f => f.Number == saved);
+                if (s.Function.SelectedItem == null)
+                    s.Function.Text = saved > 0 ? "Function " + saved : "";
+            }
+        }
+
+        private class FunctionItem
+        {
+            public readonly int Number;
+            public readonly string Name;
+
+            public FunctionItem(int number, string name)
+            {
+                Number = number;
+                Name = name;
+            }
+
+            public override string ToString() => $"{Name}  ({Number})";
+        }
+
+        private int? Function(Slot s)
+        {
+            if (s.Function.SelectedItem is FunctionItem f)
+                return f.Number;
+            // typed text: a number, or the start of a name
+            var text = s.Function.Text.Trim();
+            if (int.TryParse(text, out var n) && n > 0)
+                return n;
+            var match = s.Function.Items.Cast<FunctionItem>().FirstOrDefault(i => i.ToString().StartsWith(text, StringComparison.OrdinalIgnoreCase));
+            return match?.Number;
+        }
+
+        private void Save(Slot s)
+        {
+            var f = Function(s);
+            Settings.Instance[Key(s, "desc")] = (f ?? 0).ToString(CultureInfo.InvariantCulture);
+            Settings.Instance.Save();
+        }
+
+        private async Task Send(Slot s, int position, string word)
+        {
+            var f = Function(s);
+            if (busy)
+                return;
+            if (f == null)
+            {
+                result.Text = $"Aux {s.Index + 1}: pick a function first.";
+                result.ForeColor = T.Current.Caution;
+                return;
+            }
+
+            Save(s);
+            busy = true;
+            var name = (s.Function.SelectedItem as FunctionItem)?.Name ?? "function " + f;
+            result.Text = $"{name} · {word} · sending…";
+            result.ForeColor = T.Current.TextMuted;
+            var ok = await SendAsync(MAVLink.MAV_CMD.DO_AUX_FUNCTION, f.Value, position);
+            busy = false;
+            if (IsDisposed)
+                return;
+            if (ok)
+                s.LastPosition = position;
+            result.Text = $"{name} · {word} · " + (ok ? "accepted" : "not accepted (the function may not be supported by this firmware or in this mode)");
+            result.ForeColor = ok ? T.Current.Ok : T.Current.Warning;
+        }
+
+        public override void ApplyTokens()
+        {
+            base.ApplyTokens();
+            var p = T.Current;
+            result.BackColor = p.Surface;
+            result.ForeColor = p.TextMuted;
+            foreach (var s in slots)
+            {
+                s.Function.BackColor = p.SurfaceRaised;
+                s.Function.ForeColor = p.TextPrimary;
+            }
+        }
+
+        public override void UpdateView(CurrentState cs, bool connected)
+        {
+            if (connected)
+                LoadOptions();
+            foreach (var s in slots)
+            {
+                s.Low.Enabled = s.Mid.Enabled = s.High.Enabled = connected && !busy;
+                s.Low.Style = s.LastPosition == Position(s, "low", 0) ? TokenButton.Kind.Current : TokenButton.Kind.Normal;
+                s.Mid.Style = s.LastPosition == Position(s, "mid", 1) ? TokenButton.Kind.Current : TokenButton.Kind.Normal;
+                s.High.Style = s.LastPosition == Position(s, "high", 2) ? TokenButton.Kind.Current : TokenButton.Kind.Normal;
+            }
+        }
+    }
+
+    // =====================================================================================================
+    // Simple actions
+    // =====================================================================================================
+
+    /// <summary>
+    /// Four large actions for the moment something needs doing now: hold position, return home, land, resume
+    /// the mission. The modes follow the airframe (QuadPlane holds in QLOITER and lands with QLAND, a plane
+    /// loiters and returns with RTL, a copter uses LOITER / RTL / LAND, a rover HOLD / RTL). Each waits for the
+    /// vehicle to confirm the mode and says so if it doesn't. Land asks first.
+    /// </summary>
+    public class FlySimplePage : FlyToolPage
+    {
+        private readonly TableLayoutPanel grid;
+        private readonly BigAction hold, home, land, resume;
+        private readonly Label result;
+        private FlightCommandProfile.Family family = (FlightCommandProfile.Family)(-1);
+        private bool busy;
+
+        public FlySimplePage()
+        {
+            result = new Label { Dock = DockStyle.Bottom, Height = 34, Font = T.Detail, TextAlign = ContentAlignment.MiddleLeft };
+            grid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2, BackColor = Color.Transparent };
+            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            grid.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+            grid.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+            hold = new BigAction { Title = "Hold position" };
+            home = new BigAction { Title = "Return home" };
+            land = new BigAction { Title = "Land here", Danger = true };
+            resume = new BigAction { Title = "Resume mission" };
+            hold.Click += async (s, e) => await Do(hold, FlightCommandProfile.PauseMode(family), false);
+            home.Click += async (s, e) => await Do(home, FlightCommandProfile.ReturnMode(family), false);
+            land.Click += async (s, e) => await Do(land, FlightCommandProfile.LandMode(family), true);
+            resume.Click += async (s, e) => await Do(resume, "AUTO", false);
+            var all = new[] { hold, home, land, resume };
+            for (int i = 0; i < 4; i++)
+            {
+                all[i].Dock = DockStyle.Fill;
+                all[i].Margin = new Padding(0, 0, i % 2 == 0 ? T.Space2 : 0, T.Space2);
+                grid.Controls.Add(all[i], i % 2, i / 2);
+            }
+
+            Controls.Add(grid);
+            Controls.Add(result);
+            ApplyTokens();
+        }
+
+        private async Task Do(BigAction button, string mode, bool confirm)
+        {
+            if (busy || string.IsNullOrEmpty(mode))
+                return;
+            if (confirm && System.CustomMessageBox.Show($"Land now in {mode}?\n\nThe aircraft descends where it is.",
+                    "Land here", System.CustomMessageBox.MessageBoxButtons.YesNo, System.CustomMessageBox.MessageBoxIcon.Warning,
+                    "Land", "Cancel") != System.CustomMessageBox.DialogResult.Yes)
+                return;
+            busy = true;
+            result.Text = $"{button.Title} · switching to {mode}…";
+            result.ForeColor = T.Current.TextMuted;
+            var ok = await FlightCommands.SetModeInteractiveAsync(FindForm(), mode);
+            busy = false;
+            if (IsDisposed)
+                return;
+            result.Text = $"{button.Title} · {mode} " + (ok ? "confirmed by the vehicle" : "not confirmed");
+            result.ForeColor = ok ? T.Current.Ok : T.Current.Warning;
+        }
+
+        public override void ApplyTokens()
+        {
+            base.ApplyTokens();
+            result.BackColor = T.Current.Surface;
+            result.ForeColor = T.Current.TextMuted;
+        }
+
+        public override void UpdateView(CurrentState cs, bool connected)
+        {
+            var f = FlightCommands.CurrentFamily();
+            if (f != family)
+            {
+                family = f;
+                hold.Detail = FlightCommandProfile.PauseMode(f);
+                home.Detail = FlightCommandProfile.ReturnMode(f);
+                land.Detail = FlightCommandProfile.LandMode(f);
+                resume.Detail = "AUTO";
+            }
+
+            var current = (cs?.mode ?? "").ToUpperInvariant();
+            foreach (var b in new[] { hold, home, land, resume })
+            {
+                b.Enabled = connected && !busy && !string.IsNullOrEmpty(b.Detail);
+                b.Current = connected && string.Equals(b.Detail, current, StringComparison.OrdinalIgnoreCase);
+                b.Invalidate();
+            }
+
+            if (string.IsNullOrEmpty(result.Text))
+                result.Text = connected ? "Each action waits for the vehicle to confirm the mode." : "Connect a vehicle to use these.";
+        }
+
+        /// <summary>A large target: action name, the mode it uses underneath, current-mode ring.</summary>
+        private class BigAction : TokenControl
+        {
+            public string Title, Detail;
+            public bool Danger, Current;
+            private bool hover, pressed;
+
+            public BigAction()
+            {
+                Cursor = Cursors.Hand;
+                TabStop = true;
+            }
+
+            protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+            protected override void OnMouseLeave(EventArgs e) { hover = false; pressed = false; Invalidate(); base.OnMouseLeave(e); }
+            protected override void OnMouseDown(MouseEventArgs e) { pressed = true; Invalidate(); base.OnMouseDown(e); }
+            protected override void OnMouseUp(MouseEventArgs e) { pressed = false; Invalidate(); base.OnMouseUp(e); }
+            protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+
+            protected override void OnClick(EventArgs e)
+            {
+                if (Enabled)
+                    base.OnClick(e);
+            }
+
+            protected override void OnKeyUp(KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)
+                    OnClick(EventArgs.Empty);
+                base.OnKeyUp(e);
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                var g = e.Graphics;
+                FillParentBackground(g);
+                Smooth(g);
+                var p = T.Current;
+                Color fill, border, text;
+                if (!Enabled)
+                {
+                    fill = p.Surface;
+                    border = p.Divider;
+                    text = p.TextMuted;
+                }
+                else if (Danger)
+                {
+                    fill = pressed ? ControlPaint.Dark(p.WarningSurface, 0.05f) : p.WarningSurface;
+                    border = p.Warning;
+                    text = p.WarningText;
+                }
+                else
+                {
+                    fill = Current ? p.BrandSurface : pressed ? ControlPaint.Dark(p.SurfaceRaised, 0.05f) : hover ? ControlPaint.Light(p.SurfaceRaised, 0.08f) : p.SurfaceRaised;
+                    border = Current || hover || Focused ? p.Brand : p.BorderControl;
+                    text = Current ? p.BrandText : p.TextPrimary;
+                }
+
+                using (var path = T.RoundedRect(new RectangleF(1, 1, Width - 2.5f, Height - 2.5f), T.CardRadius))
+                using (var b = new SolidBrush(fill))
+                using (var pen = new Pen(border, Current || hover || Focused ? 2.5f : 1.5f))
+                {
+                    g.FillPath(b, path);
+                    g.DrawPath(pen, path);
+                }
+
+                var centre = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis;
+                DrawText(g, Title, T.Title, text, new Rectangle(8, Height / 2 - 34, Width - 16, 40), centre);
+                var sub = string.IsNullOrEmpty(Detail) ? "not on this vehicle" : Detail + (Current ? "  ·  now" : "");
+                DrawText(g, sub, T.MonoStrong, Enabled ? (Danger ? p.WarningText : p.TextSecondary) : p.TextMuted, new Rectangle(8, Height / 2 + 6, Width - 16, 28), centre);
             }
         }
     }
