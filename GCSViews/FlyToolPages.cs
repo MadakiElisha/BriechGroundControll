@@ -1019,12 +1019,13 @@ namespace MissionPlanner.GCSViews
         public FlyAuxPage()
         {
             AutoScroll = true;
-            result = new Label { Dock = DockStyle.Top, Height = 30, Font = T.Detail, TextAlign = ContentAlignment.MiddleLeft,
+            result = new Label { Dock = DockStyle.Top, Height = 44, Font = T.Detail, TextAlign = ContentAlignment.MiddleLeft,
                 Text = "Pick a function, then Low / Mid / High. Same as flipping an RC switch assigned to it. Right-click a button to rename it." };
-            table = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 4, BackColor = Color.Transparent };
+            // fixed height, not AutoSize: an auto-sized table shrinks the percent column (the picker) to nothing
+            table = new TableLayoutPanel { Dock = DockStyle.Top, Height = Slots * 52, ColumnCount = 4, BackColor = Color.Transparent };
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             for (int i = 0; i < 3; i++)
-                table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 104));
+                table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 84));
             for (int i = 0; i < Slots; i++)
                 AddSlot(i);
             Controls.Add(table);
@@ -1215,8 +1216,8 @@ namespace MissionPlanner.GCSViews
 
     /// <summary>
     /// Four large actions for the moment something needs doing now: hold position, return home, land, resume
-    /// the mission. The modes follow the airframe (QuadPlane holds in QLOITER and lands with QLAND, a plane
-    /// loiters and returns with RTL, a copter uses LOITER / RTL / LAND, a rover HOLD / RTL). Each waits for the
+    /// the mission. The modes follow the airframe (the same modes as the Pause / Return / Land buttons elsewhere:
+    /// a QuadPlane loiters, returns with RTL and lands with QLAND, a copter uses LOITER / RTL / LAND, a rover HOLD / RTL). Each waits for the
     /// vehicle to confirm the mode and says so if it doesn't. Land asks first.
     /// </summary>
     public class FlySimplePage : FlyToolPage
