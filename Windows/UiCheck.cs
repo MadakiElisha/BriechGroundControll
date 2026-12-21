@@ -420,6 +420,8 @@ static class UiCheck
         Shot("w-analytics-hover");
 
         LinkStats("hovering");
+        var wallStart = DateTime.UtcNow;
+        var simStart = cs.datetime;
 
         // forward flight: SITL applies accelerometer noise only while the main motor runs, so the vibration test
         // flies as a plane. Centred sticks; airspeed against GPS and wind must agree.
@@ -432,13 +434,22 @@ static class UiCheck
             Problem("findings in healthy forward flight: " + Findings());
         Shot("w-analytics-cruise");
 
+        // how fast the simulator runs here: the vehicle's clock against ours
+        var simSpeed = (cs.datetime - simStart).TotalSeconds / Math.Max(1, (DateTime.UtcNow - wallStart).TotalSeconds);
+        var realTime = simSpeed > 0.5;
+        Say($"SITL runs at {simSpeed * 100:0}% of real time" + (realTime ? "" : ": telemetry arrives in bursts, so time-based checks are reported, not judged"));
+
+        var vibeBefore = Math.Max(cs.vibex, Math.Max(cs.vibey, cs.vibez));
         SetSim("SIM_ACC1_RND", 35);
         SetSim("SIM_ACC2_RND", 35);
         SetSim("SIM_ACC3_RND", 35);
         var vibe = WaitFor("airframe.vibe", 60);
-        Say($"vibration injected: {(vibe ? "raised" : "NOT raised")}; {MetricsLine()}; findings [{Findings()}]");
-        if (!vibe)
+        var vibeAfter = Math.Max(cs.vibex, Math.Max(cs.vibey, cs.vibez));
+        Say($"vibration injected: {(vibe ? "raised" : "NOT raised")}, raw vibration {vibeBefore:0.00} -> {vibeAfter:0.00} m/s2; {MetricsLine()}; findings [{Findings()}]");
+        if (!vibe && realTime)
             Problem("analytics did not flag the injected vibration");
+        if (!realTime && vibeAfter <= vibeBefore)
+            Problem("injected vibration never reached the telemetry");
         Shot("w-analytics-vibe");
         fly.ShowTools(false);
         Pause(1500);
@@ -452,7 +463,7 @@ static class UiCheck
         while (DateTime.Now < cleared && FlightAnalyticsFeed.Findings.Any(f => f.Id == "airframe.vibe"))
             Pause(500);
         Say($"after removing the vibration: {MetricsLine()}; findings [{Findings()}]");
-        if (FlightAnalyticsFeed.Findings.Any(f => f.Id == "airframe.vibe"))
+        if (FlightAnalyticsFeed.Findings.Any(f => f.Id == "airframe.vibe") && realTime)
             Problem("vibration finding did not clear once the vibration stopped");
 
         rcThrottle = 1500;

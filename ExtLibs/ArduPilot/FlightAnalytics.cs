@@ -631,7 +631,7 @@ namespace MissionPlanner.ArduPilot
                     Id = "link.quality", Area = Area.Link,
                     Severity = avg < Limit.LinkWarningPct ? Severity.Warning : Severity.Caution,
                     Title = avg < Limit.LinkWarningPct ? "Telemetry link poor" : "Telemetry link weakening",
-                    Detail = $"{avg:0}% of packets arriving over the last 20 s" +
+                    Detail = $"Link quality {avg:0}% over the last 20 s (lost packets and dropouts)" +
                              (double.IsNaN(s.DistHomeM) ? "." : $", {Km(s.DistHomeM)} out.") +
                              " Check the GCS antenna orientation; the aircraft will follow its GCS failsafe if the link is lost."
                 };
