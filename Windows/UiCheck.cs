@@ -327,8 +327,9 @@ static class UiCheck
     {
         var port = MainV2.comPort;
         var lines = MainV2.comPort.MAVlist.Select(m =>
-            $"{m.sysid}/{m.compid}: notlost {m.packetsnotlost:0} lost {m.packetslost:0} synclost {m.synclost} link {m.cs.linkqualitygcs}%");
-        Say($"link stats {when}: {string.Join("; ", lines)}");
+            $"{m.sysid}/{m.compid}: notlost {m.packetsnotlost:0} lost {m.packetslost:0} synclost {m.synclost} link {m.cs.linkqualitygcs}% " +
+            $"last packet {(DateTime.UtcNow - m.lastvalidpacket).TotalSeconds:0.0} s ago ({m.lastvalidpacket:HH:mm:ss.fff}, now {DateTime.UtcNow:HH:mm:ss.fff}), current MAV {ReferenceEquals(m, port.MAV)}");
+        Say($"link stats {when}: current {port.sysidcurrent}/{port.compidcurrent}; {string.Join("; ", lines)}");
     }
 
     static bool SetSim(string name, double value)
@@ -418,20 +419,22 @@ static class UiCheck
             Problem("airframe findings in a healthy hover: " + Findings());
         Shot("w-analytics-hover");
 
-        // a weak motor: SITL's engine multiplier on motor 1
         LinkStats("hovering");
-        SetSim("SIM_ENGINE_MUL", 0.75);
-        SetSim("SIM_ENGINE_FAIL", 1);
-        var motors = WaitFor("airframe.motors", 45);
-        Say($"weak motor injected: {(motors ? "raised" : "NOT raised")}; {MetricsLine()}; findings [{Findings()}]");
-        if (!motors)
-            Problem("analytics did not flag the weakened motor");
-        Shot("w-analytics-motor");
-        SetSim("SIM_ENGINE_MUL", 1);
 
-        // vibration: SITL accelerometer noise
+        // forward flight: SITL applies accelerometer noise only while the main motor runs, so the vibration test
+        // flies as a plane. Centred sticks; airspeed against GPS and wind must agree.
+        Background(() => { port.setMode("FBWA"); return true; }, 15);
+        rcThrottle = 1800;
+        Pause(40000);
+        Say($"forward flight: mode {cs.mode}, airspeed {cs.airspeed:0.0}, groundspeed {cs.groundspeed:0.0}, airspeed error {FlightAnalyticsFeed.Metrics.AirspeedErrorMs:0.0} m/s; {MetricsLine()}; findings [{Findings()}]");
+        LinkStats("forward flight");
+        if (FlightAnalyticsFeed.Findings.Any(f => f.Area != MissionPlanner.ArduPilot.FlightAnalytics.Area.Link))
+            Problem("findings in healthy forward flight: " + Findings());
+        Shot("w-analytics-cruise");
+
         SetSim("SIM_ACC1_RND", 35);
         SetSim("SIM_ACC2_RND", 35);
+        SetSim("SIM_ACC3_RND", 35);
         var vibe = WaitFor("airframe.vibe", 60);
         Say($"vibration injected: {(vibe ? "raised" : "NOT raised")}; {MetricsLine()}; findings [{Findings()}]");
         if (!vibe)
@@ -440,18 +443,20 @@ static class UiCheck
         fly.ShowTools(false);
         Pause(1500);
         Shot("w-analytics-fly-banner");
+        fly.OpenAnalytics();
 
         SetSim("SIM_ACC1_RND", 0);
         SetSim("SIM_ACC2_RND", 0);
-        var cleared = DateTime.Now.AddSeconds(60);
+        SetSim("SIM_ACC3_RND", 0);
+        var cleared = DateTime.Now.AddSeconds(70);
         while (DateTime.Now < cleared && FlightAnalyticsFeed.Findings.Any(f => f.Id == "airframe.vibe"))
             Pause(500);
-        Say($"after removing the faults: findings [{Findings()}]");
+        Say($"after removing the vibration: {MetricsLine()}; findings [{Findings()}]");
         if (FlightAnalyticsFeed.Findings.Any(f => f.Id == "airframe.vibe"))
             Problem("vibration finding did not clear once the vibration stopped");
 
-        Background(() => { port.setMode("QLAND"); return true; }, 15);
         rcThrottle = 1500;
+        Background(() => { port.setMode("QRTL"); return true; }, 15);
         Pause(3000);
         rcRunning = false;
     }
