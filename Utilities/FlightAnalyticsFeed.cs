@@ -254,8 +254,26 @@ namespace MissionPlanner.Utilities
             }
 
             // link
-            s.LinkQualityPct = cs.linkqualitygcs;
+            s.LinkQualityPct = LinkPercent(mav);
             return s;
+        }
+
+        /// <summary>
+        /// Share of packets arriving, from the MAVLink sequence numbers (received / (received + lost)), and 0 once
+        /// nothing has arrived for 3 s. CurrentState.linkqualitygcs is not used: a separate once-a-second decay pulls
+        /// it towards 0 whenever its timer and the packet stamps disagree, so it shows 0% on a lossless link.
+        /// </summary>
+        public static double LinkPercent(MAVState mav)
+        {
+            if (mav == null)
+                return double.NaN;
+            if ((DateTime.UtcNow - mav.lastvalidpacket).TotalSeconds > 3)
+                return 0;
+            var ok = mav.packetsnotlost;
+            var lost = mav.packetslost;
+            if (ok <= 0)
+                return double.NaN;
+            return Math.Max(0, Math.Min(100, ok / (ok + Math.Max(0, lost)) * 100.0));
         }
 
         // ---- motor outputs: the channels whose SERVOn_FUNCTION is Motor1..Motor8 (33..40), in motor order

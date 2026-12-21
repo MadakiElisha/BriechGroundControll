@@ -777,8 +777,9 @@ namespace MissionPlanner.GCSViews
             lblMode.Text = (cs.mode ?? "").ToUpperInvariant() + " · " + (cs.armed ? "ARMED" : "DISARMED");
             lblMode.ForeColor = cs.armed ? p.Caution : p.TextPrimary;
             var s = MainV2.comPort.BaseStream;
-            lblLink.Text = $"{s.PortName} · {(s.BaudRate > 0 ? s.BaudRate.ToString() : "")}   Link {cs.linkqualitygcs}%";
-            lblLink.ForeColor = cs.linkqualitygcs < 70 ? p.Caution : p.TextSecondary;
+            var link = FlightAnalyticsFeed.LinkPercent(MainV2.comPort.MAV);
+            lblLink.Text = $"{s.PortName} · {(s.BaudRate > 0 ? s.BaudRate.ToString() : "")}   Link {(double.IsNaN(link) ? "--" : link.ToString("0"))}%";
+            lblLink.ForeColor = link < 70 ? p.Caution : p.TextSecondary;
         }
 
         private void UpdateAttitude(CurrentState cs, bool connected)

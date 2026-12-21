@@ -316,7 +316,10 @@ static class UiCheck
     static string MetricsLine()
     {
         var m = FlightAnalyticsFeed.Metrics;
-        return $"vibe {m.VibeMax:0.0} (trend {m.VibeTrendPerMin:0.0}/min, clips {m.ClipsLastMin:0}), ekf {m.EkfWorst:0.00}, motor spread {m.MotorSpreadUs:0} us, " +
+        var c = MainV2.comPort.MAV.cs;
+        return $"raw vibe {c.vibex:0.00}/{c.vibey:0.00}/{c.vibez:0.00} clips {c.vibeclip0}/{c.vibeclip1}/{c.vibeclip2}, " +
+               $"out5-8 {c.ch5out:0}/{c.ch6out:0}/{c.ch7out:0}/{c.ch8out:0}, in air {c.timeInAir:0} s, link {FlightAnalyticsFeed.LinkPercent(MainV2.comPort.MAV):0}%; " +
+               $"vibe {m.VibeMax:0.0} (trend {m.VibeTrendPerMin:0.0}/min, clips {m.ClipsLastMin:0}), ekf {m.EkfWorst:0.00}, motor spread {m.MotorSpreadUs:0} us, " +
                $"endurance {m.EnduranceMin:0.0} min, home+land {m.NeededHomeMin:0.0} min, link {m.LinkAvgPct:0}%";
     }
 
