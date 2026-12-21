@@ -346,9 +346,28 @@ static class UiCheck
         Pause(1500);
         Background(() => { port.setMode("QLOITER"); return true; }, 15);
         Pause(2000);
-        var armed = Background(() => port.doARM(true, true), 30);
-        Pause(2000);
-        Say($"armed {cs.armed} (command {(armed ? "accepted" : "not accepted")}), mode {cs.mode}");
+        var since = DateTime.Now;
+        for (int attempt = 1; attempt <= 3 && !cs.armed; attempt++)
+        {
+            var accepted = Background(() => port.doARM(true, true), 30);
+            for (int w = 0; w < 10 && !cs.armed; w++)
+                Pause(500);
+            Say($"arm attempt {attempt}: armed {cs.armed} (command {(accepted ? "accepted" : "not accepted")}), mode {cs.mode}");
+            if (cs.armed)
+            {
+                // still armed a moment later? (an autopilot can disarm itself straight away)
+                rcThrottle = 1300;
+                Pause(1500);
+                if (!cs.armed)
+                    Say("disarmed again straight after arming");
+            }
+
+            if (!cs.armed)
+                Pause(4000);
+        }
+
+        lock (cs.messages)
+            Say("autopilot messages since arming: " + string.Join(" | ", cs.messages.Where(x => x.time >= since.AddSeconds(-5)).Select(x => x.message)));
         if (!cs.armed)
         {
             Problem("could not arm the SITL quadplane for the analytics flight");

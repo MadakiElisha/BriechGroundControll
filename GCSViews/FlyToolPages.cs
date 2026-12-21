@@ -1404,17 +1404,16 @@ namespace MissionPlanner.GCSViews
         public FlyAnalyticsPage()
         {
             AutoScroll = true;
-            var top = new Panel { Dock = DockStyle.Top, Height = 48, BackColor = Color.Transparent };
-            heading = new Label { Dock = DockStyle.Fill, Font = T.Detail, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true };
-            var limits = new TokenButton { Text = "Limits…", Dock = DockStyle.Right, Width = 96, Margin = new Padding(T.Space2, 4, 0, 4) };
-            var debrief = new TokenButton { Text = "Debrief log", Dock = DockStyle.Right, Width = 120 };
+            // the buttons on their own row, then the status line across the full width (narrow centre at 1024 px)
+            var top = new Panel { Dock = DockStyle.Top, Height = 44, BackColor = Color.Transparent };
+            var limits = new TokenButton { Text = "Limits…", Dock = DockStyle.Left, Width = 96 };
+            var debrief = new TokenButton { Text = "Debrief log", Dock = DockStyle.Left, Width = 120 };
             limits.Click += (s, e) => EditLimits();
             debrief.Click += (s, e) => OpenDebrief();
-            top.Controls.Add(heading);
-            top.Controls.Add(new Panel { Dock = DockStyle.Right, Width = T.Space2, BackColor = Color.Transparent });
-            top.Controls.Add(debrief);
-            top.Controls.Add(new Panel { Dock = DockStyle.Right, Width = T.Space2, BackColor = Color.Transparent });
             top.Controls.Add(limits);
+            top.Controls.Add(new Panel { Dock = DockStyle.Left, Width = T.Space2, BackColor = Color.Transparent });
+            top.Controls.Add(debrief);
+            heading = new Label { Dock = DockStyle.Top, Height = 44, Font = T.Detail, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true };
 
             findings = new FindingsView { Dock = DockStyle.Top };
             cards = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true, BackColor = Color.Transparent, Padding = new Padding(0, T.Space2, 0, 0) };
@@ -1427,6 +1426,7 @@ namespace MissionPlanner.GCSViews
 
             Controls.Add(cards);
             Controls.Add(findings);
+            Controls.Add(heading);
             Controls.Add(top);
             Resize += (s, e) => LayoutCards();
             ApplyTokens();
@@ -1523,7 +1523,7 @@ namespace MissionPlanner.GCSViews
             else if (!fresh)
                 heading.Text = "Waiting for telemetry…";
             else if (!FlightAnalyticsFeed.Flying)
-                heading.Text = "On the ground: energy, airframe and navigation checks start at takeoff. Link and engine temperature are watched now.";
+                heading.Text = "On the ground. Flight checks start at takeoff.";
             else
                 heading.Text = list.Count == 0 ? "In flight: all checks normal." : $"In flight: {list.Count} finding{(list.Count == 1 ? "" : "s")}.";
 
@@ -1560,16 +1560,16 @@ namespace MissionPlanner.GCSViews
             card["vibe"].Set("Vibration", N(m.VibeMax, "0") + " m/s²",
                 $"clips {N(m.ClipsLastMin, "0")} last min{trend}",
                 double.IsNaN(m.VibeMax) ? T.State.Neutral : StateOf(list, "airframe.vibe", "airframe.clip"));
-            card["ekf"].Set("Navigation (EKF)", N(m.EkfWorst, "0.00"), "worst variance, 1.0 = limit",
+            card["ekf"].Set("Navigation (EKF)", N(m.EkfWorst, "0.00"), "worst variance",
                 double.IsNaN(m.EkfWorst) ? T.State.Neutral : StateOf(list, "nav.ekf", "nav.wind"));
             card["motors"].Set("Motor balance", double.IsNaN(m.MotorSpreadUs) ? "--" : N(m.MotorSpreadUs, "0") + " µs",
                 double.IsNaN(m.MotorSpreadUs) ? "judged while hovering" : "spread between motors",
                 double.IsNaN(m.MotorSpreadUs) ? T.State.Neutral : StateOf(list, "airframe.motors"));
             card["airspeed"].Visible = plane;
             card["airspeed"].Set("Airspeed check", double.IsNaN(m.AirspeedErrorMs) ? "--" : (m.AirspeedErrorMs >= 0 ? "+" : "") + N(m.AirspeedErrorMs, "0.0") + " m/s",
-                "measured vs GPS and wind",
+                "vs GPS and wind",
                 double.IsNaN(m.AirspeedErrorMs) ? T.State.Neutral : StateOf(list, "nav.airspeed"));
-            card["link"].Set("Telemetry link", N(m.LinkAvgPct, "0") + "%", "packets arriving, last 20 s",
+            card["link"].Set("Telemetry link", N(m.LinkAvgPct, "0") + "%", "packets, last 20 s",
                 double.IsNaN(m.LinkAvgPct) ? T.State.Neutral : StateOf(list, "link.quality"));
         }
 
@@ -1639,8 +1639,8 @@ namespace MissionPlanner.GCSViews
                     }
 
                     var title = !live ? "Not analysing" : flying ? "All checks normal" : "Ready";
-                    var sub = !live ? "Analytics run whenever a vehicle is connected." :
-                        "Watching endurance, engine, vibration, EKF, wind, airspeed, motors and link.";
+                    var sub = !live ? "Runs whenever a vehicle is connected." :
+                        flying ? "Energy, engine, airframe, navigation, link." : "Link and engine are watched now.";
                     DrawText(g, title, T.BodyStrong, p.TextPrimary, new Rectangle(16, 8, Width - 32, 26));
                     DrawText(g, sub, T.Detail, p.TextSecondary, new Rectangle(16, 34, Width - 32, 22));
                     return;
