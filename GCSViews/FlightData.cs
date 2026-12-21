@@ -7334,6 +7334,7 @@ namespace MissionPlanner.GCSViews
         /// <summary>Classic Fly tool pages Modern Fly can show: key and caption.</summary>
         public static readonly (string Key, string Title, string Detail)[] ModernTools =
         {
+            ("analytics", "Flight analytics", "Live endurance, engine, vibration and navigation checks"),
             ("quick", "Dashboard", "Pick-your-own telemetry values"),
             ("status", "Status", "Every telemetry value, live"),
             ("gauges", "Gauges", "Speed, altitude, heading dials"),

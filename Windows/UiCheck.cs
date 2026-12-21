@@ -261,6 +261,149 @@ static class UiCheck
         GaugesNearZero();
         ToolbarAtWidths();
         CpuByScreen();
+        AnalyticsFlight();
+    }
+
+    // ---- in-flight analytics against a real SITL flight with injected faults
+
+    static volatile int rcThrottle = 1000;
+    static volatile bool rcRunning;
+
+    static bool Background(Func<bool> work, int seconds = 30)
+    {
+        var t = Task.Run(work);
+        var until = DateTime.Now.AddSeconds(seconds);
+        while (!t.IsCompleted && DateTime.Now < until)
+            Pause(100);
+        return t.IsCompleted && !t.IsFaulted && t.Result;
+    }
+
+    static void StartRcOverride()
+    {
+        rcRunning = true;
+        Task.Run(() =>
+        {
+            var port = MainV2.comPort;
+            while (rcRunning)
+            {
+                try
+                {
+                    var rc = new MAVLink.mavlink_rc_channels_override_t
+                    {
+                        target_system = (byte)port.MAV.sysid,
+                        target_component = (byte)port.MAV.compid,
+                        chan1_raw = 1500, chan2_raw = 1500, chan3_raw = (ushort)rcThrottle, chan4_raw = 1500
+                    };
+                    port.sendPacket(rc, port.MAV.sysid, port.MAV.compid);
+                }
+                catch
+                {
+                }
+
+                Thread.Sleep(100);
+            }
+        });
+    }
+
+    static string Findings() =>
+        string.Join(" | ", FlightAnalyticsFeed.Findings.Select(f => $"{f.Severity} {f.Id} \"{f.Title}\""));
+
+    static string MetricsLine()
+    {
+        var m = FlightAnalyticsFeed.Metrics;
+        return $"vibe {m.VibeMax:0.0} (trend {m.VibeTrendPerMin:0.0}/min, clips {m.ClipsLastMin:0}), ekf {m.EkfWorst:0.00}, motor spread {m.MotorSpreadUs:0} us, " +
+               $"endurance {m.EnduranceMin:0.0} min, home+land {m.NeededHomeMin:0.0} min, link {m.LinkAvgPct:0}%";
+    }
+
+    static bool WaitFor(string id, int seconds)
+    {
+        var until = DateTime.Now.AddSeconds(seconds);
+        while (DateTime.Now < until)
+        {
+            if (FlightAnalyticsFeed.Findings.Any(f => f.Id == id))
+                return true;
+            Pause(500);
+        }
+
+        return false;
+    }
+
+    static void AnalyticsFlight()
+    {
+        var port = MainV2.comPort;
+        var cs = port.MAV.cs;
+        var fly = MainV2.instance.FlyView;
+        MainV2.View.ShowScreen("FlyView");
+        fly.OpenAnalytics();
+        Pause(3000);
+
+        Say($"analytics on the ground: flying={FlightAnalyticsFeed.Flying}, findings [{Findings()}]; {MetricsLine()}");
+        if (FlightAnalyticsFeed.Findings.Any(f => f.Area != MissionPlanner.ArduPilot.FlightAnalytics.Area.Link))
+            Problem("analytics raised findings on the ground: " + Findings());
+
+        // hover in QLOITER on RC override, as a pilot would
+        StartRcOverride();
+        Pause(1500);
+        Background(() => { port.setMode("QLOITER"); return true; }, 15);
+        Pause(2000);
+        var armed = Background(() => port.doARM(true, true), 30);
+        Pause(2000);
+        Say($"armed {cs.armed} (command {(armed ? "accepted" : "not accepted")}), mode {cs.mode}");
+        if (!cs.armed)
+        {
+            Problem("could not arm the SITL quadplane for the analytics flight");
+            rcRunning = false;
+            return;
+        }
+
+        rcThrottle = 1850;
+        var climb = DateTime.Now.AddSeconds(20);
+        while (DateTime.Now < climb && cs.alt < 25)
+            Pause(500);
+        rcThrottle = 1500;
+        Pause(25000);
+        Say($"hovering: alt {cs.alt:0.0} m, mode {cs.mode}, flying={FlightAnalyticsFeed.Flying}; {MetricsLine()}; findings [{Findings()}]");
+        if (!FlightAnalyticsFeed.Flying)
+            Problem("analytics did not detect the flight");
+        if (double.IsNaN(FlightAnalyticsFeed.Metrics.MotorSpreadUs))
+            Problem("analytics has no motor balance while hovering");
+        var quietHover = FlightAnalyticsFeed.Findings.Where(f => f.Area == MissionPlanner.ArduPilot.FlightAnalytics.Area.Airframe).ToList();
+        if (quietHover.Count > 0)
+            Problem("airframe findings in a healthy hover: " + Findings());
+        Shot("w-analytics-hover");
+
+        // a weak motor: SITL's engine multiplier on motor 1
+        Background(() => port.setParam("SIM_ENGINE_MUL", 0.75) && port.setParam("SIM_ENGINE_FAIL", 1), 20);
+        var motors = WaitFor("airframe.motors", 45);
+        Say($"weak motor injected: {(motors ? "raised" : "NOT raised")}; {MetricsLine()}; findings [{Findings()}]");
+        if (!motors)
+            Problem("analytics did not flag the weakened motor");
+        Shot("w-analytics-motor");
+        Background(() => port.setParam("SIM_ENGINE_MUL", 1), 20);
+
+        // vibration: SITL accelerometer noise
+        Background(() => port.setParam("SIM_ACC1_RND", 35) && port.setParam("SIM_ACC2_RND", 35), 20);
+        var vibe = WaitFor("airframe.vibe", 60);
+        Say($"vibration injected: {(vibe ? "raised" : "NOT raised")}; {MetricsLine()}; findings [{Findings()}]");
+        if (!vibe)
+            Problem("analytics did not flag the injected vibration");
+        Shot("w-analytics-vibe");
+        fly.ShowTools(false);
+        Pause(1500);
+        Shot("w-analytics-fly-banner");
+
+        Background(() => port.setParam("SIM_ACC1_RND", 0) && port.setParam("SIM_ACC2_RND", 0), 20);
+        var cleared = DateTime.Now.AddSeconds(60);
+        while (DateTime.Now < cleared && FlightAnalyticsFeed.Findings.Any(f => f.Id == "airframe.vibe"))
+            Pause(500);
+        Say($"after removing the faults: findings [{Findings()}]");
+        if (FlightAnalyticsFeed.Findings.Any(f => f.Id == "airframe.vibe"))
+            Problem("vibration finding did not clear once the vibration stopped");
+
+        Background(() => { port.setMode("QLAND"); return true; }, 15);
+        rcThrottle = 1500;
+        Pause(3000);
+        rcRunning = false;
     }
 
     /// <summary>
