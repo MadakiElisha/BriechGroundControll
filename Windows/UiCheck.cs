@@ -134,6 +134,11 @@ static class UiCheck
                 Say($"app log {appender.File}: {lines.Length} lines, {bad.Count} error lines shown");
                 foreach (var l in bad)
                     Say("applog " + (l.Length > 400 ? l.Substring(0, 400) : l));
+                // link-quality diagnosis: what the seq-number loss accounting saw
+                var lost = lines.Where(l => l.Contains("pkts lost")).ToList();
+                Say($"app log: {lost.Count} 'pkts lost' lines");
+                foreach (var l in lost.Take(8).Concat(lost.Skip(Math.Max(8, lost.Count - 4))))
+                    Say("applog-lost " + (l.Length > 300 ? l.Substring(0, 300) : l));
             }
         }
         catch (Exception ex)
@@ -315,6 +320,24 @@ static class UiCheck
                $"endurance {m.EnduranceMin:0.0} min, home+land {m.NeededHomeMin:0.0} min, link {m.LinkAvgPct:0}%";
     }
 
+    static void LinkStats(string when)
+    {
+        var port = MainV2.comPort;
+        var lines = MainV2.comPort.MAVlist.Select(m =>
+            $"{m.sysid}/{m.compid}: notlost {m.packetsnotlost:0} lost {m.packetslost:0} synclost {m.synclost} link {m.cs.linkqualitygcs}%");
+        Say($"link stats {when}: {string.Join("; ", lines)}");
+    }
+
+    static bool SetSim(string name, double value)
+    {
+        var port = MainV2.comPort;
+        var exists = port.MAV.param.ContainsKey(name);
+        var ok = exists && Background(() => port.setParam(name, value), 20);
+        var now = exists ? port.MAV.param[name].Value.ToString() : "missing";
+        Say($"set {name} = {value}: {(ok ? "accepted" : "NOT accepted")}, value now {now}");
+        return ok;
+    }
+
     static bool WaitFor(string id, int seconds)
     {
         var until = DateTime.Now.AddSeconds(seconds);
@@ -338,6 +361,7 @@ static class UiCheck
         Pause(3000);
 
         Say($"analytics on the ground: flying={FlightAnalyticsFeed.Flying}, findings [{Findings()}]; {MetricsLine()}");
+        LinkStats("on the ground");
         if (FlightAnalyticsFeed.Findings.Any(f => f.Area != MissionPlanner.ArduPilot.FlightAnalytics.Area.Link))
             Problem("analytics raised findings on the ground: " + Findings());
 
@@ -376,7 +400,7 @@ static class UiCheck
         }
 
         rcThrottle = 1850;
-        var climb = DateTime.Now.AddSeconds(20);
+        var climb = DateTime.Now.AddSeconds(30);
         while (DateTime.Now < climb && cs.alt < 25)
             Pause(500);
         rcThrottle = 1500;
@@ -392,16 +416,19 @@ static class UiCheck
         Shot("w-analytics-hover");
 
         // a weak motor: SITL's engine multiplier on motor 1
-        Background(() => port.setParam("SIM_ENGINE_MUL", 0.75) && port.setParam("SIM_ENGINE_FAIL", 1), 20);
+        LinkStats("hovering");
+        SetSim("SIM_ENGINE_MUL", 0.75);
+        SetSim("SIM_ENGINE_FAIL", 1);
         var motors = WaitFor("airframe.motors", 45);
         Say($"weak motor injected: {(motors ? "raised" : "NOT raised")}; {MetricsLine()}; findings [{Findings()}]");
         if (!motors)
             Problem("analytics did not flag the weakened motor");
         Shot("w-analytics-motor");
-        Background(() => port.setParam("SIM_ENGINE_MUL", 1), 20);
+        SetSim("SIM_ENGINE_MUL", 1);
 
         // vibration: SITL accelerometer noise
-        Background(() => port.setParam("SIM_ACC1_RND", 35) && port.setParam("SIM_ACC2_RND", 35), 20);
+        SetSim("SIM_ACC1_RND", 35);
+        SetSim("SIM_ACC2_RND", 35);
         var vibe = WaitFor("airframe.vibe", 60);
         Say($"vibration injected: {(vibe ? "raised" : "NOT raised")}; {MetricsLine()}; findings [{Findings()}]");
         if (!vibe)
@@ -411,7 +438,8 @@ static class UiCheck
         Pause(1500);
         Shot("w-analytics-fly-banner");
 
-        Background(() => port.setParam("SIM_ACC1_RND", 0) && port.setParam("SIM_ACC2_RND", 0), 20);
+        SetSim("SIM_ACC1_RND", 0);
+        SetSim("SIM_ACC2_RND", 0);
         var cleared = DateTime.Now.AddSeconds(60);
         while (DateTime.Now < cleared && FlightAnalyticsFeed.Findings.Any(f => f.Id == "airframe.vibe"))
             Pause(500);
