@@ -355,8 +355,45 @@ static class UiCheck
         return false;
     }
 
+    /// <summary>
+    /// Watch the time between packets the app processes for a while, from a dedicated thread (not the pool), and
+    /// report the longest gap: SITL streams continuously, so a long gap means the app stopped reading.
+    /// </summary>
+    static void GapProbe(string what, int seconds)
+    {
+        var mav = MainV2.comPort.MAV;
+        double maxGap = 0, sumGap = 0;
+        int samples = 0;
+        var done = false;
+        var t = new Thread(() =>
+        {
+            var until = DateTime.UtcNow.AddSeconds(seconds);
+            while (DateTime.UtcNow < until)
+            {
+                var gap = (DateTime.UtcNow - mav.lastvalidpacket).TotalSeconds;
+                maxGap = Math.Max(maxGap, gap);
+                sumGap += gap;
+                samples++;
+                Thread.Sleep(50);
+            }
+
+            done = true;
+        }) { IsBackground = true };
+        t.Start();
+        while (!done)
+            Pause(200);
+        ThreadPool.GetAvailableThreads(out var workers, out var io);
+        ThreadPool.GetMinThreads(out var minWorkers, out var minIo);
+        Say($"packet gaps {what}: longest {maxGap:0.0} s, average {sumGap / Math.Max(1, samples):0.00} s; pool free {workers} (min {minWorkers}), " +
+            $"process threads {System.Diagnostics.Process.GetCurrentProcess().Threads.Count}");
+    }
+
     static void AnalyticsFlight()
     {
+        GapProbe("as the app runs", 30);
+        ThreadPool.SetMinThreads(64, 64);
+        GapProbe("with the thread pool's minimum raised to 64", 30);
+
         var port = MainV2.comPort;
         var cs = port.MAV.cs;
         var fly = MainV2.instance.FlyView;
