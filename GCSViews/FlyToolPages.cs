@@ -13,6 +13,7 @@ using MissionPlanner.Controls.Fly;
 using MissionPlanner.Utilities;
 using T = MissionPlanner.Utilities.DesignTokens;
 using FlightCommandProfile = MissionPlanner.ArduPilot.FlightCommandProfile;
+using FlightAnalytics = MissionPlanner.ArduPilot.FlightAnalytics;
 
 namespace MissionPlanner.GCSViews
 {
@@ -44,6 +45,7 @@ namespace MissionPlanner.GCSViews
                 case "servo": return new FlyServoPage();
                 case "aux": return new FlyAuxPage();
                 case "simple": return new FlySimplePage();
+                case "analytics": return new FlyAnalyticsPage();
                 default: return null;
             }
         }
@@ -1377,6 +1379,298 @@ namespace MissionPlanner.GCSViews
                 DrawText(g, Title, T.Title, text, new Rectangle(8, Height / 2 - 34, Width - 16, 40), centre);
                 var sub = string.IsNullOrEmpty(Detail) ? "not on this vehicle" : Detail + (Current ? "  ·  now" : "");
                 DrawText(g, sub, T.MonoStrong, Enabled ? (Danger ? p.WarningText : p.TextSecondary) : p.TextMuted, new Rectangle(8, Height / 2 + 6, Width - 16, 28), centre);
+            }
+        }
+    }
+
+    // =====================================================================================================
+    // Flight analytics
+    // =====================================================================================================
+
+    /// <summary>
+    /// What the in-flight analytics engine (<see cref="ArduPilot.FlightAnalytics"/>) sees: its active findings, most
+    /// severe first, with the reasoning and numbers, then the derived figures behind them (endurance against the
+    /// time needed to get home, vibration trend, EKF, motor balance, engine, link). Findings are also written to
+    /// LogDir/analytics for the debrief.
+    /// </summary>
+    public class FlyAnalyticsPage : FlyToolPage
+    {
+        private readonly FindingsView findings;
+        private readonly FlowLayoutPanel cards;
+        private readonly Label heading;
+        private readonly Dictionary<string, ReadoutCard> card = new Dictionary<string, ReadoutCard>();
+        private DateTime shown;
+
+        public FlyAnalyticsPage()
+        {
+            AutoScroll = true;
+            // the buttons on their own row, then the status line across the full width (narrow centre at 1024 px)
+            var top = new Panel { Dock = DockStyle.Top, Height = 44, BackColor = Color.Transparent };
+            var limits = new TokenButton { Text = "Limits…", Dock = DockStyle.Left, Width = 96 };
+            var debrief = new TokenButton { Text = "Debrief log", Dock = DockStyle.Left, Width = 120 };
+            limits.Click += (s, e) => EditLimits();
+            debrief.Click += (s, e) => OpenDebrief();
+            top.Controls.Add(limits);
+            top.Controls.Add(new Panel { Dock = DockStyle.Left, Width = T.Space2, BackColor = Color.Transparent });
+            top.Controls.Add(debrief);
+            heading = new Label { Dock = DockStyle.Top, Height = 44, Font = T.Detail, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true };
+
+            findings = new FindingsView { Dock = DockStyle.Top };
+            cards = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true, BackColor = Color.Transparent, Padding = new Padding(0, T.Space2, 0, 0) };
+            foreach (var key in new[] { "battery", "home", "fuel", "engine", "vibe", "ekf", "motors", "airspeed", "link" })
+            {
+                var c = new ReadoutCard { Margin = new Padding(0, 0, T.Space2, T.Space2) };
+                card[key] = c;
+                cards.Controls.Add(c);
+            }
+
+            Controls.Add(cards);
+            Controls.Add(findings);
+            Controls.Add(heading);
+            Controls.Add(top);
+            Resize += (s, e) => LayoutCards();
+            ApplyTokens();
+            LayoutCards();
+        }
+
+        private void LayoutCards()
+        {
+            var w = ClientSize.Width - Padding.Horizontal - SystemInformation.VerticalScrollBarWidth;
+            if (w <= 0)
+                return;
+            var cols = Math.Max(2, Math.Min(4, w / 210));
+            var cw = (w - cols * T.Space2) / cols;
+            foreach (var c in card.Values)
+                c.Width = Math.Max(140, cw);
+            findings.Width = w;
+        }
+
+        private void EditLimits()
+        {
+            if (!Ask("Fuel tank", "Usable fuel in the tank, cc (empty if this aircraft has no engine)", FlightAnalyticsFeed.FuelCapacityKey))
+                return;
+            if (!Ask("Engine head temperature", "Caution from, °C", FlightAnalyticsFeed.HeadTempCautionKey, "200"))
+                return;
+            Ask("Engine head temperature", "Warning from, °C (from the engine manual)", FlightAnalyticsFeed.HeadTempWarningKey, "230");
+        }
+
+        private static bool Ask(string title, string prompt, string key, string fallback = "")
+        {
+            var v = Settings.Instance[key];
+            if (string.IsNullOrEmpty(v))
+                v = fallback;
+            if (InputBox.Show(title, prompt, ref v) != DialogResult.OK)
+                return false;
+            v = (v ?? "").Trim();
+            if (v.Length > 0 && !double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out _))
+            {
+                System.CustomMessageBox.Show("Enter a number, like 2500.", title);
+                return false;
+            }
+
+            Settings.Instance[key] = v;
+            Settings.Instance.Save();
+            return true;
+        }
+
+        private static void OpenDebrief()
+        {
+            try
+            {
+                var dir = System.IO.Path.Combine(Settings.Instance.LogDir, "analytics");
+                System.IO.Directory.CreateDirectory(dir);
+                System.Diagnostics.Process.Start(dir);
+            }
+            catch (Exception ex)
+            {
+                log.Debug(ex);
+            }
+        }
+
+        public override void ApplyTokens()
+        {
+            base.ApplyTokens();
+            heading.BackColor = T.Current.Surface;
+            heading.ForeColor = T.Current.TextSecondary;
+        }
+
+        private static T.State StateOf(IList<FlightAnalytics.Finding> list, params string[] ids)
+        {
+            var f = list.Where(x => ids.Contains(x.Id)).OrderByDescending(x => x.Severity).FirstOrDefault();
+            if (f == null)
+                return T.State.Ok;
+            return f.Severity == FlightAnalytics.Severity.Warning ? T.State.Warning : T.State.Caution;
+        }
+
+        private static string N(double v, string format) => double.IsNaN(v) || double.IsInfinity(v) ? "--" : v.ToString(format, CultureInfo.InvariantCulture);
+
+        public override void UpdateView(CurrentState cs, bool connected)
+        {
+            // the engine samples at 2 Hz; repaint only when there's something new
+            if (FlightAnalyticsFeed.LastSample == shown && shown != default(DateTime))
+                return;
+            shown = FlightAnalyticsFeed.LastSample;
+
+            var list = FlightAnalyticsFeed.Findings;
+            var m = FlightAnalyticsFeed.Metrics;
+            var family = FlightCommands.CurrentFamily();
+            var plane = family == FlightCommandProfile.Family.FixedWing || family == FlightCommandProfile.Family.QuadPlane;
+            var efi = cs != null && (cs.efi_rpm > 0 || cs.efi_headtemp > 0);
+            var fresh = (DateTime.UtcNow - FlightAnalyticsFeed.LastSample).TotalSeconds < 3;
+
+            if (!connected)
+                heading.Text = "Connect a vehicle to start the in-flight checks.";
+            else if (!fresh)
+                heading.Text = "Waiting for telemetry…";
+            else if (!FlightAnalyticsFeed.Flying)
+                heading.Text = "On the ground. Flight checks start at takeoff.";
+            else
+                heading.Text = list.Count == 0 ? "In flight: all checks normal." : $"In flight: {list.Count} finding{(list.Count == 1 ? "" : "s")}.";
+
+            findings.Set(list, connected && fresh, FlightAnalyticsFeed.Flying);
+            Ready(m, list, plane, efi, cs);
+            LayoutCards();
+        }
+
+        private void Ready(FlightAnalytics.Metrics m, IList<FlightAnalytics.Finding> list, bool plane, bool efi, CurrentState cs)
+        {
+            var energy = StateOf(list, "energy.battery");
+            card["battery"].Set("Battery endurance", N(m.EnduranceMin, "0") + " min",
+                double.IsNaN(m.AvgCurrentA) ? "at the current draw" : $"at {N(m.AvgCurrentA, "0.0")} A average",
+                double.IsNaN(m.EnduranceMin) ? T.State.Neutral : energy);
+            var wind = double.IsNaN(m.HeadwindHomeMs) ? "" : m.HeadwindHomeMs >= 0 ? $", {N(m.HeadwindHomeMs, "0")} m/s headwind" : $", {N(-m.HeadwindHomeMs, "0")} m/s tailwind";
+            card["home"].Set("Home and land", N(m.NeededHomeMin, "0.0") + " min",
+                double.IsNaN(m.ReturnGroundspeedMs) ? "in flight only" : $"{N(m.ReturnGroundspeedMs, "0")} m/s back{wind}",
+                double.IsNaN(m.NeededHomeMin) ? T.State.Neutral : T.State.Info);
+
+            card["fuel"].Visible = efi;
+            card["engine"].Visible = efi;
+            if (efi)
+            {
+                var tank = FlightAnalyticsFeed.Setting(FlightAnalyticsFeed.FuelCapacityKey, double.NaN);
+                card["fuel"].Set("Fuel endurance", N(m.FuelEnduranceMin, "0") + " min",
+                    double.IsNaN(tank) ? "set the tank size in Limits" : $"burning {N(m.FuelBurnCcMin, "0")} cc/min",
+                    double.IsNaN(m.FuelEnduranceMin) ? T.State.Neutral : StateOf(list, "energy.fuel"));
+                card["engine"].Set("Engine", N(cs?.efi_rpm ?? double.NaN, "0") + " rpm",
+                    $"head {N(cs?.efi_headtemp ?? double.NaN, "0")} °C · steadiness ±{N(m.EngineRpmCv * 100, "0")}%",
+                    StateOf(list, "engine.cht", "engine.rough", "engine.stopped", "engine.health"));
+            }
+
+            var trend = double.IsNaN(m.VibeTrendPerMin) ? "" : $" · {(m.VibeTrendPerMin >= 0 ? "+" : "")}{N(m.VibeTrendPerMin, "0")}/min";
+            card["vibe"].Set("Vibration", N(m.VibeMax, "0") + " m/s²",
+                $"clips {N(m.ClipsLastMin, "0")} last min{trend}",
+                double.IsNaN(m.VibeMax) ? T.State.Neutral : StateOf(list, "airframe.vibe", "airframe.clip"));
+            card["ekf"].Set("Navigation (EKF)", N(m.EkfWorst, "0.00"), "worst variance",
+                double.IsNaN(m.EkfWorst) ? T.State.Neutral : StateOf(list, "nav.ekf", "nav.wind"));
+            card["motors"].Set("Motor balance", double.IsNaN(m.MotorSpreadUs) ? "--" : N(m.MotorSpreadUs, "0") + " µs",
+                double.IsNaN(m.MotorSpreadUs) ? "judged while hovering" : "spread between motors",
+                double.IsNaN(m.MotorSpreadUs) ? T.State.Neutral : StateOf(list, "airframe.motors"));
+            card["airspeed"].Visible = plane;
+            card["airspeed"].Set("Airspeed check", double.IsNaN(m.AirspeedErrorMs) ? "--" : (m.AirspeedErrorMs >= 0 ? "+" : "") + N(m.AirspeedErrorMs, "0.0") + " m/s",
+                "vs GPS and wind",
+                double.IsNaN(m.AirspeedErrorMs) ? T.State.Neutral : StateOf(list, "nav.airspeed"));
+            card["link"].Set("Telemetry link", N(m.LinkAvgPct, "0") + "%", "packets, last 20 s",
+                double.IsNaN(m.LinkAvgPct) ? T.State.Neutral : StateOf(list, "link.quality"));
+        }
+
+        /// <summary>The findings as cards: severity bar, title, reasoning, how long it has stood.</summary>
+        private class FindingsView : TokenControl
+        {
+            private IList<FlightAnalytics.Finding> items = new List<FlightAnalytics.Finding>();
+            private bool live, flying;
+            private string signature = "";
+
+            public FindingsView()
+            {
+                Height = 72;
+            }
+
+            public void Set(IList<FlightAnalytics.Finding> list, bool live, bool flying)
+            {
+                var sig = string.Join("|", list.Select(f => f.Id + f.Severity + f.Detail)) + live + flying;
+                items = list;
+                this.live = live;
+                this.flying = flying;
+                var h = Measure();
+                if (Height != h)
+                    Height = h;
+                if (sig != signature)
+                {
+                    signature = sig;
+                    Invalidate();
+                }
+            }
+
+            private int DetailHeight(string text, int width) =>
+                TextRenderer.MeasureText(text ?? "", T.Detail, new Size(Math.Max(50, width), 1000), TextFormatFlags.WordBreak | TextFormatFlags.NoPadding).Height;
+
+            private int Measure()
+            {
+                if (items.Count == 0)
+                    return 72;
+                var w = Width - 40;
+                return items.Sum(f => 46 + DetailHeight(f.Detail, w) + T.Space2) + 4;
+            }
+
+            protected override void OnResize(EventArgs e)
+            {
+                base.OnResize(e);
+                var h = Measure();
+                if (Height != h)
+                    Height = h;
+                Invalidate();
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                var g = e.Graphics;
+                FillParentBackground(g);
+                Smooth(g);
+                var p = T.Current;
+                if (items.Count == 0)
+                {
+                    T.StateColors(live && flying ? T.State.Ok : T.State.Neutral, out var surface, out var border, out var mark);
+                    using (var path = T.RoundedRect(new RectangleF(0.5f, 0.5f, Width - 1.5f, 64), 10))
+                    using (var b = new SolidBrush(surface))
+                    using (var pen = new Pen(border))
+                    {
+                        g.FillPath(b, path);
+                        g.DrawPath(pen, path);
+                    }
+
+                    var title = !live ? "Not analysing" : flying ? "All checks normal" : "Ready";
+                    var sub = !live ? "Runs whenever a vehicle is connected." :
+                        flying ? "Energy, engine, airframe, navigation, link." : "Link and engine are watched now.";
+                    DrawText(g, title, T.BodyStrong, p.TextPrimary, new Rectangle(16, 8, Width - 32, 26));
+                    DrawText(g, sub, T.Detail, p.TextSecondary, new Rectangle(16, 34, Width - 32, 22));
+                    return;
+                }
+
+                var y = 0;
+                var w = Width - 40;
+                foreach (var f in items)
+                {
+                    var dh = DetailHeight(f.Detail, w);
+                    var h = 46 + dh;
+                    var state = f.Severity == FlightAnalytics.Severity.Warning ? T.State.Warning : T.State.Caution;
+                    T.StateColors(state, out var surface, out var border, out var mark);
+                    using (var path = T.RoundedRect(new RectangleF(0.5f, y + 0.5f, Width - 1.5f, h - 1), 10))
+                    using (var b = new SolidBrush(surface))
+                    using (var pen = new Pen(border))
+                    using (var bar = new SolidBrush(mark))
+                    {
+                        g.FillPath(b, path);
+                        g.DrawPath(pen, path);
+                        g.FillRectangle(bar, 6, y + 10, 4, h - 20);
+                    }
+
+                    var tag = f.Severity == FlightAnalytics.Severity.Warning ? "WARNING" : "CAUTION";
+                    DrawText(g, tag, T.Label, mark, new Rectangle(20, y + 8, 80, 20));
+                    DrawText(g, f.Title, T.BodyStrong, p.TextPrimary, new Rectangle(100, y + 6, Width - 120, 24));
+                    TextRenderer.DrawText(g, f.Detail ?? "", T.Detail, new Rectangle(20, y + 36, w, dh + 4), p.TextSecondary,
+                        TextFormatFlags.WordBreak | TextFormatFlags.NoPadding);
+                    y += h + T.Space2;
+                }
             }
         }
     }

@@ -134,6 +134,11 @@ static class UiCheck
                 Say($"app log {appender.File}: {lines.Length} lines, {bad.Count} error lines shown");
                 foreach (var l in bad)
                     Say("applog " + (l.Length > 400 ? l.Substring(0, 400) : l));
+                // link-quality diagnosis: what the seq-number loss accounting saw
+                var lost = lines.Where(l => l.Contains("pkts lost")).ToList();
+                Say($"app log: {lost.Count} 'pkts lost' lines");
+                foreach (var l in lost.Take(8).Concat(lost.Skip(Math.Max(8, lost.Count - 4))))
+                    Say("applog-lost " + (l.Length > 300 ? l.Substring(0, 300) : l));
             }
         }
         catch (Exception ex)
@@ -261,6 +266,248 @@ static class UiCheck
         GaugesNearZero();
         ToolbarAtWidths();
         CpuByScreen();
+        AnalyticsFlight();
+    }
+
+    // ---- in-flight analytics against a real SITL flight with injected faults
+
+    static volatile int rcThrottle = 1000;
+    static volatile bool rcRunning;
+
+    static bool Background(Func<bool> work, int seconds = 30)
+    {
+        var t = Task.Run(work);
+        var until = DateTime.Now.AddSeconds(seconds);
+        while (!t.IsCompleted && DateTime.Now < until)
+            Pause(100);
+        return t.IsCompleted && !t.IsFaulted && t.Result;
+    }
+
+    static void StartRcOverride()
+    {
+        rcRunning = true;
+        Task.Run(() =>
+        {
+            var port = MainV2.comPort;
+            while (rcRunning)
+            {
+                try
+                {
+                    var rc = new MAVLink.mavlink_rc_channels_override_t
+                    {
+                        target_system = (byte)port.MAV.sysid,
+                        target_component = (byte)port.MAV.compid,
+                        chan1_raw = 1500, chan2_raw = 1500, chan3_raw = (ushort)rcThrottle, chan4_raw = 1500
+                    };
+                    port.sendPacket(rc, port.MAV.sysid, port.MAV.compid);
+                }
+                catch
+                {
+                }
+
+                Thread.Sleep(100);
+            }
+        });
+    }
+
+    static string Findings() =>
+        string.Join(" | ", FlightAnalyticsFeed.Findings.Select(f => $"{f.Severity} {f.Id} \"{f.Title}\""));
+
+    static string MetricsLine()
+    {
+        var m = FlightAnalyticsFeed.Metrics;
+        var c = MainV2.comPort.MAV.cs;
+        return $"raw vibe {c.vibex:0.00}/{c.vibey:0.00}/{c.vibez:0.00} clips {c.vibeclip0}/{c.vibeclip1}/{c.vibeclip2}, " +
+               $"out5-8 {c.ch5out:0}/{c.ch6out:0}/{c.ch7out:0}/{c.ch8out:0}, in air {c.timeInAir:0} s, link {FlightAnalyticsFeed.LinkPercent(MainV2.comPort.MAV):0}%; " +
+               $"vibe {m.VibeMax:0.0} (trend {m.VibeTrendPerMin:0.0}/min, clips {m.ClipsLastMin:0}), ekf {m.EkfWorst:0.00}, motor spread {m.MotorSpreadUs:0} us, " +
+               $"endurance {m.EnduranceMin:0.0} min, home+land {m.NeededHomeMin:0.0} min, link {m.LinkAvgPct:0}%";
+    }
+
+    static void LinkStats(string when)
+    {
+        var port = MainV2.comPort;
+        var lines = MainV2.comPort.MAVlist.Select(m =>
+            $"{m.sysid}/{m.compid}: notlost {m.packetsnotlost:0} lost {m.packetslost:0} synclost {m.synclost} link {m.cs.linkqualitygcs}% " +
+            $"last packet {(DateTime.UtcNow - m.lastvalidpacket).TotalSeconds:0.0} s ago ({m.lastvalidpacket:HH:mm:ss.fff}, now {DateTime.UtcNow:HH:mm:ss.fff}), current MAV {ReferenceEquals(m, port.MAV)}");
+        Say($"link stats {when}: current {port.sysidcurrent}/{port.compidcurrent}; {string.Join("; ", lines)}");
+    }
+
+    static bool SetSim(string name, double value)
+    {
+        var port = MainV2.comPort;
+        var exists = port.MAV.param.ContainsKey(name);
+        var ok = exists && Background(() => port.setParam(name, value), 20);
+        var now = exists ? port.MAV.param[name].Value.ToString() : "missing";
+        Say($"set {name} = {value}: {(ok ? "accepted" : "NOT accepted")}, value now {now}");
+        return ok;
+    }
+
+    static bool WaitFor(string id, int seconds)
+    {
+        var until = DateTime.Now.AddSeconds(seconds);
+        while (DateTime.Now < until)
+        {
+            if (FlightAnalyticsFeed.Findings.Any(f => f.Id == id))
+                return true;
+            Pause(500);
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Watch the time between packets the app processes for a while, from a dedicated thread (not the pool), and
+    /// report the longest gap: SITL streams continuously, so a long gap means the app stopped reading.
+    /// </summary>
+    static void GapProbe(string what, int seconds)
+    {
+        var mav = MainV2.comPort.MAV;
+        double maxGap = 0, sumGap = 0;
+        int samples = 0;
+        var done = false;
+        var t = new Thread(() =>
+        {
+            var until = DateTime.UtcNow.AddSeconds(seconds);
+            while (DateTime.UtcNow < until)
+            {
+                var gap = (DateTime.UtcNow - mav.lastvalidpacket).TotalSeconds;
+                maxGap = Math.Max(maxGap, gap);
+                sumGap += gap;
+                samples++;
+                Thread.Sleep(50);
+            }
+
+            done = true;
+        }) { IsBackground = true };
+        t.Start();
+        while (!done)
+            Pause(200);
+        ThreadPool.GetAvailableThreads(out var workers, out var io);
+        ThreadPool.GetMinThreads(out var minWorkers, out var minIo);
+        Say($"packet gaps {what}: longest {maxGap:0.0} s, average {sumGap / Math.Max(1, samples):0.00} s; pool free {workers} (min {minWorkers}), " +
+            $"process threads {System.Diagnostics.Process.GetCurrentProcess().Threads.Count}");
+    }
+
+    static void AnalyticsFlight()
+    {
+        // standing diagnostic: SITL streams continuously, so long gaps mean the app's telemetry arrives in bursts
+        GapProbe("on the ground", 30);
+
+        var port = MainV2.comPort;
+        var cs = port.MAV.cs;
+        var fly = MainV2.instance.FlyView;
+        MainV2.View.ShowScreen("FlyView");
+        fly.OpenAnalytics();
+        Pause(3000);
+
+        Say($"analytics on the ground: flying={FlightAnalyticsFeed.Flying}, findings [{Findings()}]; {MetricsLine()}");
+        LinkStats("on the ground");
+        if (FlightAnalyticsFeed.Findings.Any(f => f.Area != MissionPlanner.ArduPilot.FlightAnalytics.Area.Link))
+            Problem("analytics raised findings on the ground: " + Findings());
+
+        // hover in QLOITER on RC override, as a pilot would
+        StartRcOverride();
+        Pause(1500);
+        Background(() => { port.setMode("QLOITER"); return true; }, 15);
+        Pause(2000);
+        var since = DateTime.Now;
+        for (int attempt = 1; attempt <= 3 && !cs.armed; attempt++)
+        {
+            var accepted = Background(() => port.doARM(true, true), 30);
+            for (int w = 0; w < 10 && !cs.armed; w++)
+                Pause(500);
+            Say($"arm attempt {attempt}: armed {cs.armed} (command {(accepted ? "accepted" : "not accepted")}), mode {cs.mode}");
+            if (cs.armed)
+            {
+                // still armed a moment later? (an autopilot can disarm itself straight away)
+                rcThrottle = 1300;
+                Pause(1500);
+                if (!cs.armed)
+                    Say("disarmed again straight after arming");
+            }
+
+            if (!cs.armed)
+                Pause(4000);
+        }
+
+        lock (cs.messages)
+            Say("autopilot messages since arming: " + string.Join(" | ", cs.messages.Where(x => x.time >= since.AddSeconds(-5)).Select(x => x.message)));
+        if (!cs.armed)
+        {
+            Problem("could not arm the SITL quadplane for the analytics flight");
+            rcRunning = false;
+            return;
+        }
+
+        rcThrottle = 1850;
+        var climb = DateTime.Now.AddSeconds(30);
+        while (DateTime.Now < climb && cs.alt < 25)
+            Pause(500);
+        rcThrottle = 1500;
+        Pause(25000);
+        Say($"hovering: alt {cs.alt:0.0} m, mode {cs.mode}, flying={FlightAnalyticsFeed.Flying}; {MetricsLine()}; findings [{Findings()}]");
+        if (!FlightAnalyticsFeed.Flying)
+            Problem("analytics did not detect the flight");
+        if (double.IsNaN(FlightAnalyticsFeed.Metrics.MotorSpreadUs))
+            Problem("analytics has no motor balance while hovering");
+        var quietHover = FlightAnalyticsFeed.Findings.Where(f => f.Area == MissionPlanner.ArduPilot.FlightAnalytics.Area.Airframe).ToList();
+        if (quietHover.Count > 0)
+            Problem("airframe findings in a healthy hover: " + Findings());
+        Shot("w-analytics-hover");
+
+        LinkStats("hovering");
+        var wallStart = DateTime.UtcNow;
+        var simStart = cs.datetime;
+
+        // forward flight: SITL applies accelerometer noise only while the main motor runs, so the vibration test
+        // flies as a plane. Centred sticks; airspeed against GPS and wind must agree.
+        Background(() => { port.setMode("FBWA"); return true; }, 15);
+        rcThrottle = 1800;
+        Pause(40000);
+        Say($"forward flight: mode {cs.mode}, airspeed {cs.airspeed:0.0}, groundspeed {cs.groundspeed:0.0}, airspeed error {FlightAnalyticsFeed.Metrics.AirspeedErrorMs:0.0} m/s; {MetricsLine()}; findings [{Findings()}]");
+        LinkStats("forward flight");
+        if (FlightAnalyticsFeed.Findings.Any(f => f.Area != MissionPlanner.ArduPilot.FlightAnalytics.Area.Link))
+            Problem("findings in healthy forward flight: " + Findings());
+        Shot("w-analytics-cruise");
+
+        // how fast the simulator runs here: the vehicle's clock against ours
+        var simSpeed = (cs.datetime - simStart).TotalSeconds / Math.Max(1, (DateTime.UtcNow - wallStart).TotalSeconds);
+        var realTime = simSpeed > 0.5;
+        Say($"SITL runs at {simSpeed * 100:0}% of real time" + (realTime ? "" : ": telemetry arrives in bursts, so time-based checks are reported, not judged"));
+
+        var vibeBefore = Math.Max(cs.vibex, Math.Max(cs.vibey, cs.vibez));
+        SetSim("SIM_ACC1_RND", 35);
+        SetSim("SIM_ACC2_RND", 35);
+        SetSim("SIM_ACC3_RND", 35);
+        var vibe = WaitFor("airframe.vibe", 60);
+        var vibeAfter = Math.Max(cs.vibex, Math.Max(cs.vibey, cs.vibez));
+        Say($"vibration injected: {(vibe ? "raised" : "NOT raised")}, raw vibration {vibeBefore:0.00} -> {vibeAfter:0.00} m/s2; {MetricsLine()}; findings [{Findings()}]");
+        // SITL's accelerometer noise lifts VIBE well under the 30 m/s2 caution level, so the finding itself can't be
+        // provoked here (the unit tests cover the thresholds); what must hold is that the data reached the engine
+        if (vibeAfter <= vibeBefore + 0.05)
+            Problem("injected vibration never reached the telemetry");
+        else if (!vibe)
+            Say($"vibration reached the engine ({FlightAnalyticsFeed.Metrics.VibeMax:0.00} m/s2), below the {new MissionPlanner.ArduPilot.FlightAnalytics().Limit.VibeCaution:0} m/s2 caution level, so no finding: correct");
+        Shot("w-analytics-vibe");
+        fly.ShowTools(false);
+        Pause(1500);
+        Shot("w-analytics-fly-banner");
+        fly.OpenAnalytics();
+
+        SetSim("SIM_ACC1_RND", 0);
+        SetSim("SIM_ACC2_RND", 0);
+        SetSim("SIM_ACC3_RND", 0);
+        var cleared = DateTime.Now.AddSeconds(70);
+        while (DateTime.Now < cleared && FlightAnalyticsFeed.Findings.Any(f => f.Id == "airframe.vibe"))
+            Pause(500);
+        Say($"after removing the vibration: {MetricsLine()}; findings [{Findings()}]");
+        if (FlightAnalyticsFeed.Findings.Any(f => f.Id == "airframe.vibe"))
+            Problem("vibration finding did not clear once the vibration stopped");
+
+        rcThrottle = 1500;
+        Background(() => { port.setMode("QRTL"); return true; }, 15);
+        Pause(3000);
+        rcRunning = false;
     }
 
     /// <summary>

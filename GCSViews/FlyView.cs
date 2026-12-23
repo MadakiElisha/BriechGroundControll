@@ -68,7 +68,7 @@ namespace MissionPlanner.GCSViews
 
         // footer
         private FlowLayoutPanel footer;
-        private HealthChip chipGps, chipEkf, chipBattery, chipFence, chipAirspeed, chipParams;
+        private HealthChip chipAnalytics, chipGps, chipEkf, chipBattery, chipFence, chipAirspeed, chipParams;
         private Label lblLogging;
 
         private bool commandBusy;
@@ -132,6 +132,8 @@ namespace MissionPlanner.GCSViews
             ApplyTokens();
             T.Changed += (s, e) => { if (!IsDisposed) ApplyTokens(); };
             uiTimer.Tick += (s, e) => UpdateUi();
+            // the in-flight analytics run whichever screen is showing
+            FlightAnalyticsFeed.Start();
         }
 
         #region layout
@@ -200,6 +202,9 @@ namespace MissionPlanner.GCSViews
                 WrapContents = false,
                 BackColor = Color.Transparent
             };
+            // the in-flight analytics' verdict, first because it sums up the rest; click for the reasoning
+            chipAnalytics = new HealthChip { Cursor = Cursors.Hand, AccessibleName = "Flight analytics" };
+            chipAnalytics.Click += (s, e) => OpenAnalytics();
             chipGps = new HealthChip();
             chipEkf = new HealthChip();
             chipBattery = new HealthChip();
@@ -207,7 +212,7 @@ namespace MissionPlanner.GCSViews
             chipAirspeed = new HealthChip();
             chipParams = new HealthChip();
             lblLogging = new Label { AutoSize = true, Font = T.Detail, Margin = new Padding(T.Space2, 8, 0, 0) };
-            footer.Controls.AddRange(new Control[] { chipGps, chipEkf, chipBattery, chipFence, chipAirspeed, chipParams, lblLogging });
+            footer.Controls.AddRange(new Control[] { chipAnalytics, chipGps, chipEkf, chipBattery, chipFence, chipAirspeed, chipParams, lblLogging });
 
             preflight = new FlyPreflightPanel { Dock = DockStyle.Fill, Visible = false };
             preflight.BackRequested += (s, e) => ShowPreflight(false);
@@ -772,8 +777,9 @@ namespace MissionPlanner.GCSViews
             lblMode.Text = (cs.mode ?? "").ToUpperInvariant() + " · " + (cs.armed ? "ARMED" : "DISARMED");
             lblMode.ForeColor = cs.armed ? p.Caution : p.TextPrimary;
             var s = MainV2.comPort.BaseStream;
-            lblLink.Text = $"{s.PortName} · {(s.BaudRate > 0 ? s.BaudRate.ToString() : "")}   Link {cs.linkqualitygcs}%";
-            lblLink.ForeColor = cs.linkqualitygcs < 70 ? p.Caution : p.TextSecondary;
+            var link = FlightAnalyticsFeed.LinkPercent(MainV2.comPort.MAV);
+            lblLink.Text = $"{s.PortName} · {(s.BaudRate > 0 ? s.BaudRate.ToString() : "")}   Link {(double.IsNaN(link) ? "--" : link.ToString("0"))}%";
+            lblLink.ForeColor = link < 70 ? p.Caution : p.TextSecondary;
         }
 
         private void UpdateAttitude(CurrentState cs, bool connected)
@@ -918,8 +924,38 @@ namespace MissionPlanner.GCSViews
             allMessages.Text = $"All ({items.Count})";
         }
 
+        private void UpdateAnalyticsChip(bool connected)
+        {
+            if (!connected || previewState != null)
+            {
+                chipAnalytics.Set("Analytics --", T.State.Neutral);
+                return;
+            }
+
+            var list = FlightAnalyticsFeed.Findings;
+            if (list.Count == 0)
+            {
+                chipAnalytics.Set(FlightAnalyticsFeed.Flying ? "Analytics normal" : "Analytics ready", FlightAnalyticsFeed.Flying ? T.State.Ok : T.State.Neutral);
+                return;
+            }
+
+            var top = list[0];
+            var text = top.Title.Length > 30 ? top.Title.Substring(0, 29) + "…" : top.Title;
+            if (list.Count > 1)
+                text += $" +{list.Count - 1}";
+            chipAnalytics.Set(text, top.Severity == FlightAnalytics.Severity.Warning ? T.State.Warning : T.State.Caution);
+        }
+
+        /// <summary>Open the Flight analytics page in the centre.</summary>
+        public void OpenAnalytics()
+        {
+            ShowTools(true);
+            tools.OpenTool("analytics");
+        }
+
         private void UpdateFooter(CurrentState cs, bool connected)
         {
+            UpdateAnalyticsChip(connected && cs != null);
             if (!connected || cs == null)
             {
                 chipGps.Set("GPS --", T.State.Neutral);
@@ -986,6 +1022,19 @@ namespace MissionPlanner.GCSViews
                 text = cs.messageHigh;
                 detail = "From the autopilot";
                 level = cs.messageHighSeverity <= MAVLink.MAV_SEVERITY.CRITICAL ? T.State.Warning : T.State.Caution;
+            }
+            else if (previewState == null)
+            {
+                // the analytics engine's warnings (cautions stay in the footer chip and the Analytics page)
+                var f = FlightAnalyticsFeed.Findings.FirstOrDefault(x => x.Severity == FlightAnalytics.Severity.Warning);
+                if (f != null)
+                {
+                    key = "analytics:" + f.Id;
+                    text = f.Title;
+                    detail = f.Detail;
+                    if (f.Area == FlightAnalytics.Area.Energy)
+                        action = "Send " + FlightCommandProfile.ReturnMode(family) + "…";
+                }
             }
 
             currentAlertKey = key;
